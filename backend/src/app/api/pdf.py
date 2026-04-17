@@ -6,7 +6,7 @@ Generates ATS-friendly PDFs and DOCX files using HTML templates + WeasyPrint
 - 100% format consistency between formats
 """
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, status, Request
 from fastapi.responses import Response
 from datetime import datetime
 
@@ -15,6 +15,7 @@ from models.resume import GeneratePDFRequest
 from services.template_document_generator import get_template_generator
 from utils import artifacts
 from utils.logger import logger, log_error
+from errors import DocumentGenerationException, WeasyPrintUnavailableException
 
 router = APIRouter()
 
@@ -33,7 +34,23 @@ router = APIRouter()
         500: {"description": "PDF generation failed"},
     },
 )
-async def generate_pdf(request: GeneratePDFRequest):
+async def generate_pdf(request: GeneratePDFRequest, fastapi_request: Request):
+    """
+    Generate PDF from resume JSON.
+    Checks for WeasyPrint availability before processing.
+    """
+    # Check if PDF generation is available (TASK-002)
+    if not fastapi_request.app.state.pdf_available:
+        logger.error("❌ PDF generation requested but WeasyPrint is unavailable")
+        raise WeasyPrintUnavailableException(
+            message="PDF generation is currently unavailable on this server. Please use DOCX export instead.",
+            details={
+                "reason": "WeasyPrint requires GTK3 runtime which is not installed",
+                "platform": "Likely Windows without GTK3",
+                "alternative": "Use /api/generate-docx endpoint instead"
+            }
+        )
+
     try:
         logger.info("=" * 80)
         logger.info(f"📄 PDF generation request received")
@@ -52,10 +69,7 @@ async def generate_pdf(request: GeneratePDFRequest):
         # Check if generation succeeded
         if not pdf_bytes:
             logger.error("❌ PDF generation failed")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Failed to generate PDF. Please try again.",
-            )
+            raise DocumentGenerationException(message="Failed to generate PDF. Please try again.")
 
         # Generate filename
         candidate_name = request.resume.personalInfo.name.replace(" ", "_")
@@ -84,24 +98,12 @@ async def generate_pdf(request: GeneratePDFRequest):
             },
         )
 
-    except HTTPException:
-        # Re-raise HTTP exceptions
+    except DocumentGenerationException:
         raise
-
     except Exception as e:
-        # Unexpected errors
-        logger.error(f"Unexpected error in generate_pdf endpoint: {e}")
-        log_error(
-            e,
-            {
-                "resume_id": request.resume.id,
-                "candidate_name": request.resume.personalInfo.name,
-            },
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="An unexpected error occurred while generating PDF. Please try again later.",
-        )
+        # Let global handler process it, but log context here
+        logger.error(f"Unexpected error in generating document: {e}")
+        raise DocumentGenerationException(message="An unexpected error occurred during document generation.")
 
 
 @router.post(
@@ -137,10 +139,7 @@ async def generate_docx(request: GeneratePDFRequest):
         # Check if generation succeeded
         if not docx_bytes:
             logger.error("❌ DOCX generation failed")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Failed to generate DOCX. Please try again.",
-            )
+            raise DocumentGenerationException(message="Failed to generate DOCX. Please try again.")
 
         # Generate filename
         candidate_name = request.resume.personalInfo.name.replace(" ", "_")
@@ -173,24 +172,11 @@ async def generate_docx(request: GeneratePDFRequest):
             },
         )
 
-    except HTTPException:
-        # Re-raise HTTP exceptions
+    except DocumentGenerationException:
         raise
-
     except Exception as e:
-        # Unexpected errors
         logger.error(f"Unexpected error in generate_docx endpoint: {e}")
-        log_error(
-            e,
-            {
-                "resume_id": request.resume.id,
-                "candidate_name": request.resume.personalInfo.name,
-            },
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="An unexpected error occurred while generating DOCX. Please try again later.",
-        )
+        raise DocumentGenerationException(message="An unexpected error occurred while generating DOCX.")
 
 
 @router.get(

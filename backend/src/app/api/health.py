@@ -3,52 +3,170 @@ Health check API endpoint
 Returns service status and connectivity to dependencies
 """
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, status, Request
 from datetime import datetime
-import httpx
 
 from models.resume import HealthResponse
 from app.config import settings
 from utils.logger import logger
+from services.provider_health import get_health_tracker
 
 router = APIRouter()
 
+def check_llm_providers() -> dict:
+    """
+    Check configuration status and circuit breaker state of all LLM providers.
+    Does NOT make actual API calls - only verifies configuration and recent health stats.
+    """
+    providers_status = {}
 
-async def check_open_resume_service() -> dict:
-    """Check if Open Resume service is reachable"""
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            # Changed from /api/health to root endpoint (Module 1 fix)
-            response = await client.get(f"{settings.OPEN_RESUME_URL}")
-            if response.status_code == 200:
-                return {
-                    "status": "healthy",
-                    "response_time_ms": response.elapsed.total_seconds() * 1000,
-                }
-            else:
-                return {"status": "unhealthy", "error": f"Status code: {response.status_code}"}
-    except Exception as e:
-        logger.error(f"Failed to connect to Open Resume service: {str(e)}")
-        return {"status": "unreachable", "error": str(e)}
+    # Define provider configs for iteration
+    provider_configs = {
+        "gemini": {
+            "key": settings.GEMINI_API_KEY,
+            "model": settings.GEMINI_MODEL,
+            "role": "primary",
+        },
+        "groq": {
+            "key": settings.GROQ_API_KEY,
+            "model": settings.GROQ_MODEL,
+            "role": "secondary",
+        },
+        "huggingface": {
+            "key": getattr(settings, "HUGGINGFACE_API_KEY", ""),
+            "model": getattr(settings, "HUGGINGFACE_MODEL", ""),
+            "role": "tertiary",
+        },
+        "sarvam": {
+            "key": settings.SARVAM_API_KEY,
+            "model": settings.SARVAM_MODEL,
+            "role": "quaternary",
+        },
+    }
 
+    # Get circuit breaker status from health tracker
+    health_tracker = get_health_tracker()
+    circuit_status = health_tracker.get_all_status()
 
-async def check_gemini_api() -> dict:
-    """Check if Gemini API is configured and available"""
-    if not settings.GEMINI_API_KEY:
-        return {"status": "not_configured", "error": "GEMINI_API_KEY not set"}
-
-    # Check if we can initialize the service
-    try:
-        from services.gemini import get_gemini_service
-
-        service = get_gemini_service()
-        return {
-            "status": "configured",
-            "model": service.model,
-            "key_length": len(settings.GEMINI_API_KEY),
+    for name, config in provider_configs.items():
+        cb_info = circuit_status.get(name, {"state": "closed"})
+        providers_status[name] = {
+            "configured": bool(config["key"]),
+            "model": config["model"] if config["key"] else None,
+            "role": config["role"],
+            "circuit_state": cb_info.get("state", "closed"),
+            "consecutive_failures": cb_info.get("consecutive_failures", 0),
+            "total_requests": (
+                cb_info.get("total_successes", 0)
+                + cb_info.get("total_failures", 0)
+            ),
         }
-    except Exception as e:
-        return {"status": "error", "error": str(e)}
+
+    # Determine overall status
+    configured_count = sum(1 for p in providers_status.values() if p["configured"])
+    healthy_count = sum(
+        1 for p in providers_status.values() 
+        if p["configured"] and p["circuit_state"] == "closed"
+    )
+
+    overall = "healthy"
+    if configured_count == 0:
+        overall = "unhealthy"
+    elif healthy_count == 0 and configured_count > 0:
+        overall = "unhealthy"
+    elif healthy_count < configured_count:
+        overall = "degraded"
+
+    return {
+        "status": overall,
+        "configured_count": configured_count,
+        "healthy_count": healthy_count,
+        "total_providers": len(providers_status),
+        "providers": providers_status
+    }
+
+
+def check_document_engines(request: Request) -> dict:
+    """
+    Check availability of PDF and DOCX generation engines.
+    Reads from app.state which is set during startup (TASK-002).
+    """
+    # PDF status from app.state (set by TASK-002 startup check)
+    # Default to "unknown" if TASK-002 not yet implemented
+    pdf_available = getattr(request.app.state, "pdf_available", None)
+    
+    if pdf_available is True:
+        pdf_status = {"status": "available", "engine": "WeasyPrint"}
+    elif pdf_available is False:
+        pdf_status = {
+            "status": "unavailable", 
+            "engine": "WeasyPrint",
+            "reason": "GTK3 runtime not installed"
+        }
+    else:
+        # TASK-002 not yet implemented - assume available
+        pdf_status = {"status": "unknown", "engine": "WeasyPrint"}
+    
+    # DOCX always available (python-docx has no system dependencies)
+    docx_status = {"status": "available", "engine": "python-docx"}
+    
+    return {
+        "pdf": pdf_status,
+        "docx": docx_status
+    }
+
+
+def check_speech_providers() -> dict:
+    """Check configuration and circuit state of all speech providers"""
+    from services.provider_health import get_health_tracker
+
+    providers_status = {}
+
+    provider_configs = {
+        "sarvam_speech": {
+            "key": settings.SARVAM_API_KEY,
+            "model": settings.SARVAM_SPEECH_MODEL,
+            "role": "primary",
+            "display_name": "Sarvam Speech",
+        },
+        "groq_whisper": {
+            "key": settings.GROQ_API_KEY,
+            "model": settings.GROQ_SPEECH_MODEL,
+            "role": "secondary",
+            "display_name": "Groq Whisper",
+        },
+        "huggingface_whisper": {
+            "key": settings.HUGGINGFACE_API_KEY,
+            "model": settings.HUGGINGFACE_SPEECH_MODEL,
+            "role": "tertiary",
+            "display_name": "HuggingFace Whisper",
+        },
+    }
+
+    health_tracker = get_health_tracker()
+    circuit_status = health_tracker.get_all_status()
+
+    for key, config in provider_configs.items():
+        cb_info = circuit_status.get(
+            config["display_name"], {"state": "closed"}
+        )
+        providers_status[key] = {
+            "configured": bool(config["key"]),
+            "model": config["model"] if config["key"] else None,
+            "role": config["role"],
+            "circuit_state": cb_info.get("state", "closed"),
+        }
+
+    configured_count = sum(
+        1 for p in providers_status.values() if p["configured"]
+    )
+
+    return {
+        "status": "healthy" if configured_count > 0 else "unhealthy",
+        "configured_count": configured_count,
+        "total_providers": len(providers_status),
+        "providers": providers_status,
+    }
 
 
 @router.get(
@@ -56,33 +174,46 @@ async def check_gemini_api() -> dict:
     response_model=HealthResponse,
     status_code=status.HTTP_200_OK,
     summary="Health Check",
-    description="Check API health and dependency status",
+    description="Returns API health status and dependency information",
 )
-async def health_check():
+async def health_check(request: Request):
     """
-    Health check endpoint that verifies:
+    Comprehensive health check that verifies:
     - API is running
-    - Open Resume service connectivity
-    - Gemini API configuration
+    - LLM provider configuration (Gemini, Groq, Sarvam)
+    - Speech provider configuration (Sarvam, Groq, HuggingFace)
+    - Document generation engines (PDF, DOCX)
+    
+    Does NOT make external API calls - only checks local configuration.
     """
     logger.info("Health check requested")
-
+    
     # Check dependencies
-    open_resume_status = await check_open_resume_service()
-    gemini_status = await check_gemini_api()
-
+    llm_status = check_llm_providers()
+    speech_status = check_speech_providers()
+    doc_status = check_document_engines(request)
+    
+    # Determine overall API status
+    overall_status = "healthy"
+    if llm_status["configured_count"] == 0 or speech_status["configured_count"] == 0:
+        overall_status = "unhealthy"
+    elif (llm_status["status"] == "degraded" or 
+          speech_status["status"] == "unhealthy"):
+        overall_status = "degraded"
+    
     response = HealthResponse(
-        status="healthy",
-        version="1.0.0",
+        status=overall_status,
+        version="2.0.0",
         timestamp=datetime.now(),
         services={
-            "fastapi": {"status": "healthy"},
-            "open_resume": open_resume_status,
-            "gemini_ai": gemini_status,
+            "api": {"status": "healthy"},
+            "llm_providers": llm_status,
+            "speech_providers": speech_status,
+            "document_engines": doc_status,
         },
     )
-
-    logger.info(f"Health check completed: {response.services}")
+    
+    logger.info(f"Health check completed: status={overall_status}")
     return response
 
 

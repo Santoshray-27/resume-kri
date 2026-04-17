@@ -10,6 +10,7 @@ import httpx
 import re
 from bs4 import BeautifulSoup
 from typing import Optional
+from errors import ScraperException, ScraperBlockedException, ScraperInvalidURLException
 
 router = APIRouter()
 
@@ -155,40 +156,36 @@ async def scrape_job(request: ScrapeRequest):
             response = await client.get(proxy_url)
 
             if response.status_code != 200:
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail="Failed to fetch job posting"
+                raise ScraperException(
+                    message="Failed to fetch job posting from the source.",
+                    status_code=response.status_code
                 )
 
             data = response.json()
             html_content = data.get('contents', '')
 
             if not html_content:
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail="No content received from URL"
+                raise ScraperBlockedException(
+                    message="No content received from the job posting URL. The site might be blocking automated access."
                 )
 
             # Extract job information
             job_info = extract_job_info(html_content, url)
 
             if not job_info.description:
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail="Could not extract job description from the page"
+                raise ScraperException(
+                    message="Could not extract job description from the page. The structure might be unsupported."
                 )
 
             return job_info
 
     except httpx.TimeoutException:
-        raise HTTPException(
+        raise ScraperException(
+            message="Request timed out while fetching job posting.",
             status_code=status.HTTP_408_REQUEST_TIMEOUT,
-            detail="Request timed out while fetching job posting"
+            retryable=True
         )
-    except HTTPException:
+    except (ScraperException, ScraperBlockedException, ScraperInvalidURLException):
         raise
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Scraping failed: {str(e)}"
-        )
+        raise ScraperException(message=f"Scraping failed: {str(e)}")

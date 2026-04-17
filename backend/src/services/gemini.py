@@ -3,10 +3,13 @@ Gemini AI Service for resume tailoring
 Uses the new google-genai package
 """
 
+from __future__ import annotations
+
 import json
 import time
 import re
 import threading
+import asyncio
 from typing import Dict, Any, Optional
 from google import genai
 from google.genai import types
@@ -20,6 +23,8 @@ from prompts.tailoring import (
     add_json_enforcement,
 )
 from models.resume import Resume, TailorResponse
+from services.base import BaseLLMProvider
+from errors.exceptions import LLMProviderException, LLMRateLimitException
 
 
 class TimeoutError(Exception):
@@ -67,85 +72,9 @@ def _call_with_timeout(func, timeout_seconds, *args, **kwargs):
     return result[0]
 
 
-def _build_mock_tailor_response(resume: "Resume", job_description: str) -> Dict[str, Any]:
-    """
-    Build a mock/fallback tailor response when Gemini is unavailable.
-    Uses simple keyword matching for ATS score estimation.
-    """
-    logger.warning("⚠️ Using MOCK fallback tailor response (Gemini unavailable)")
-
-    # Extract skills as flat list
-    if isinstance(resume.skills, dict):
-        flat_skills = []
-        for cat_skills in resume.skills.values():
-            flat_skills.extend(cat_skills)
-    else:
-        flat_skills = list(resume.skills)
-
-    # Simple keyword matching
-    jd_lower = job_description.lower()
-    jd_words = set(
-        word.strip(".,!?;:/()[]{}\"'").lower()
-        for word in job_description.split()
-        if len(word) > 2
-    )
-
-    matched = [s for s in flat_skills if s.lower() in jd_lower]
-    # Extract simple missing keywords from JD not in resume
-    resume_text = (
-        resume.personalInfo.summary or ""
-        + " ".join(flat_skills)
-        + " ".join(exp.position for exp in resume.experience)
-    ).lower()
-
-    common_tech_keywords = [
-        "python", "java", "javascript", "typescript", "react", "node.js", "fastapi",
-        "flask", "django", "postgresql", "mysql", "mongodb", "redis", "docker",
-        "kubernetes", "aws", "gcp", "azure", "ci/cd", "git", "rest api", "graphql",
-        "microservices", "machine learning", "tensorflow", "pytorch", "sql", "nosql"
-    ]
-    missing = [kw for kw in common_tech_keywords if kw in jd_lower and kw not in resume_text][:5]
-
-    ats_score = min(85, max(45, int((len(matched) / max(len(flat_skills), 1)) * 100)))
-
-    # Build tailored content (minimal changes for mock)
-    experiences_out = [
-        {"company": exp.company, "description": exp.description}
-        for exp in resume.experience
-    ]
-    projects_out = [
-        {"name": proj.name, "highlights": proj.highlights or [proj.description]}
-        for proj in resume.projects
-    ]
-
-    # Skill dict
-    if isinstance(resume.skills, dict):
-        skills_out = resume.skills
-    else:
-        skills_out = {"Skills": flat_skills} if flat_skills else {}
-
-    return {
-        "summary": resume.personalInfo.summary or "Experienced professional with relevant skills for this role.",
-        "experiences": experiences_out,
-        "projects": projects_out,
-        "skills": skills_out,
-        "matchedKeywords": matched[:15],
-        "missingKeywords": missing[:8],
-        "suggestions": [
-            "Add more quantifiable achievements (e.g., 'improved performance by X%')",
-            "Include keywords from the job description in your experience bullets",
-            "Consider adding a cover letter to highlight your most relevant experience",
-            "Tailor your professional summary to match the target role",
-        ],
-        "changes": [
-            "Mock response: Gemini API is temporarily unavailable (rate limit or quota exceeded)",
-            "Your original resume content has been preserved",
-            "Keyword analysis was performed using simple matching",
-        ],
-    }
 
 
-class GeminiService:
+class GeminiProvider(BaseLLMProvider):
     """Service for interacting with Gemini AI"""
 
     def __init__(self):
@@ -158,6 +87,11 @@ class GeminiService:
         self.model = settings.GEMINI_MODEL
 
         logger.info(f"✅ Gemini AI service initialized (model: {self.model})")
+
+    @property
+    def provider_name(self) -> str:
+        """Return the name of the provider"""
+        return "Gemini"
 
     def _make_request(
         self, prompt: str, retry_count: int = 0
@@ -244,7 +178,11 @@ class GeminiService:
                     "timeout_seconds": settings.GEMINI_TIMEOUT,
                 },
             )
-            return None
+            # Raise so the LLMRouter can try the next provider (TASK-006)
+            raise LLMProviderException(
+                message=f"Gemini API call timed out after {settings.GEMINI_TIMEOUT} seconds",
+                status_code=408
+            )
 
         except Exception as e:
             error_str = str(e).lower()
@@ -258,11 +196,6 @@ class GeminiService:
 
             if is_rate_limit:
                 logger.warning(f"⚠️ Gemini Rate Limit hit: {e}")
-                # Log full details for debugging
-                logger.debug(f"Rate Limit Details: {dir(e)}")
-                if hasattr(e, 'response'):
-                    logger.debug(f"Response Headers: {e.response.headers if hasattr(e.response, 'headers') else 'N/A'}")
-                    logger.debug(f"Response Content: {e.response.text if hasattr(e.response, 'text') else 'N/A'}")
                 # Don't retry on rate limit - return None immediately to trigger fallback
                 log_ai_error(e, {
                     "retry_count": retry_count,
@@ -270,7 +203,10 @@ class GeminiService:
                     "model": self.model,
                     "is_rate_limit": True,
                 })
-                return None
+                # Raise so the LLMRouter can try the next provider (TASK-006)
+                raise LLMRateLimitException(
+                    message=f"Gemini rate limit exceeded: {str(e)}"
+                )
 
             # Log error with context
             log_ai_error(
@@ -294,7 +230,10 @@ class GeminiService:
 
             # All retries failed
             logger.error(f"Gemini request failed after {settings.GEMINI_RETRY_ATTEMPTS} attempts")
-            return None
+            raise LLMProviderException(
+                message=f"Gemini request failed after {settings.GEMINI_RETRY_ATTEMPTS} retry attempts",
+                status_code=500
+            )
 
     def _build_tailoring_prompt(
         self,
@@ -549,109 +488,98 @@ STRICT REQUIREMENTS:
     ) -> Optional[TailorResponse]:
         """
         Tailor resume to match job description using minimal token approach.
-        Falls back to a mock response if Gemini API is unavailable (rate limit/quota).
+        
+        Raises LLMProviderException or LLMRateLimitException on failure,
+        allowing the LLMRouter to try the next provider in the chain.
+        
+        Args:
+            resume: The original resume to tailor
+            job_description: The target job description
+            
+        Returns:
+            TailorResponse with the enhanced resume
+            
+        Raises:
+            LLMRateLimitException: If Gemini rate limit is hit
+            LLMProviderException: If Gemini fails for any other reason
         """
         return self._tailor_resume_with_retry(resume, job_description, retry_count=0)
 
-    def _tailor_resume_with_retry(
-        self, resume: Resume, job_description: str, retry_count: int = 0
+    async def _make_request_async(
+        self, system_instruction: str, user_prompt: str
+    ) -> str:
+        """
+        Internal async request helper for the tailoring pipeline.
+        Matches the signature required by run_multi_stage_tailoring.
+        """
+        try:
+            start_time = time.time()
+            
+            # Define the API call - we use sync genai client in a thread to keep it non-blocking
+            # but providing an async interface for the pipeline
+            def api_call():
+                return self.client.models.generate_content(
+                    model=self.model,
+                    contents=types.Content(
+                        parts=[types.Part(text=user_prompt)]
+                    ),
+                    config=types.GenerateContentConfig(
+                        temperature=settings.GEMINI_TEMPERATURE,
+                        max_output_tokens=settings.GEMINI_MAX_TOKENS,
+                        system_instruction=types.Content(
+                            parts=[types.Part(text=system_instruction)]
+                        ),
+                        response_mime_type="application/json",
+                    ),
+                )
+
+            # Use our existing timeout wrapper
+            response = await asyncio.to_thread(_call_with_timeout, api_call, settings.GEMINI_TIMEOUT)
+            
+            duration_ms = (time.time() - start_time) * 1000
+            log_ai_request(self.model, len(user_prompt), len(response.text), duration_ms)
+            
+            return response.text
+        except Exception as e:
+            log_ai_error(e, {"model": self.model})
+            raise LLMProviderException(message=str(e))
+
+    async def tailor_resume(
+        self, resume: Resume, job_description: str
     ) -> Optional[TailorResponse]:
         """
-        Tailor resume to match job description using minimal token approach.
-        Falls back to a mock response if Gemini API is unavailable (rate limit/quota).
-
+        Tailor resume to match job description using 3-stage pipeline.
+        
         Args:
-            resume: Complete Resume object
-            job_description: Job description text
-
+            resume: The original resume to tailor
+            job_description: The target job description
+            
         Returns:
-            TailorResponse with enhanced resume or None if failed
+            TailorResponse with the enhanced resume and deterministic score
         """
-        logger.info(f"🎯 Starting resume tailoring for: {resume.personalInfo.name}")
-
-        # STEP 1: Extract minimal resume data (saves 60-70% tokens)
-        minimal_resume = self._extract_minimal_resume(resume)
-        minimal_json = json.dumps(minimal_resume)
-
-        # For comparison, use model_dump_json() which handles datetime serialization
-        full_resume_json = resume.model_dump_json()
-
-        logger.debug("=" * 80)
-        logger.debug("🔍 MINIMAL RESUME EXTRACTION:")
-        logger.debug(f"Original resume size: ~{len(full_resume_json)} chars")
-        logger.debug(f"Minimal resume size: ~{len(minimal_json)} chars")
-        logger.debug(f"Token savings: ~{100 - (len(minimal_json) / len(full_resume_json) * 100):.1f}%")
-        logger.debug("=" * 80)
-
-        # STEP 2: Generate prompt with minimal data
-        prompt = add_json_enforcement(
-            get_tailoring_prompt(minimal_resume, job_description, resume.personalInfo.name)
-        )
-
-        logger.debug("🔍 Generated prompt:")
-        logger.debug(f"Prompt length: {len(prompt)} characters")
-
-        # STEP 3: Get Gemini response (or use mock fallback)
-        response_text = self._make_request(prompt, retry_count=retry_count)
-        use_mock = False
-
-        if not response_text:
-            logger.warning("⚠️ Gemini unavailable — using mock fallback response")
-            use_mock = True
-            result = _build_mock_tailor_response(resume, job_description)
-        else:
-            # STEP 4: Parse response
-            result = self._parse_json_response(response_text)
-
-            if not result:
-                logger.warning("⚠️ Failed to parse Gemini response — using mock fallback")
-                use_mock = True
-                result = _build_mock_tailor_response(resume, job_description)
-
-        # STEP 5: Merge tailored content back into original resume
+        logger.info(f"🎯 Gemini: Starting 3-Stage tailoring for: {resume.personalInfo.name}")
+        
         try:
-            # The Gemini prompt returns a FLAT structure: {summary, experiences, projects, skills, matchedKeywords, ...}
-            # NOT wrapped in "tailoredResume". We pass `result` directly as the tailored content.
-            # If somehow the response IS wrapped in "tailoredResume" key, unwrap it.
-            tailored_content = result.get("tailoredResume", result)
-
-            enhanced_resume = self._merge_tailored_content(resume, tailored_content)
-
-            if self._is_resume_unchanged(resume, enhanced_resume):
-                logger.warning("⚠️ AI returned an unchanged resume.")
-                if retry_count < settings.GEMINI_RETRY_ATTEMPTS:
-                    logger.warning(f"Retrying tailoring (attempt {retry_count + 1}/{settings.GEMINI_RETRY_ATTEMPTS})")
-                    return self._tailor_resume_with_retry(resume, job_description, retry_count + 1)
-                else:
-                    raise ValueError("AI returned an unchanged resume after all retries")
-
-            logger.info("✅ Successfully merged tailored content into resume")
-            logger.debug("=" * 80)
-            logger.debug("🔍 MERGE RESULTS:")
-            logger.debug(f"Summary updated: {enhanced_resume.personalInfo.summary != resume.personalInfo.summary}")
-            logger.debug(f"Experience count: {len(enhanced_resume.experience)}")
-            logger.debug(f"Projects count: {len(enhanced_resume.projects)}")
-            logger.debug(f"Skills updated: {enhanced_resume.skills != resume.skills}")
-            logger.debug(f"Mock fallback used: {use_mock}")
-            logger.debug("=" * 80)
-
-            # STEP 6: Create response
-            return TailorResponse(
-                tailoredResume=enhanced_resume,
-                atsScore=self._calculate_ats_score(
-                    result.get("matchedKeywords", []),
-                    result.get("missingKeywords", [])
-                ),
-                matchedKeywords=result.get("matchedKeywords", []),
-                missingKeywords=result.get("missingKeywords", []),
-                suggestions=result.get("suggestions", []),
-                changes=result.get("changes", [])
+            # Execute the multi-stage pipeline
+            from services.tailoring_pipeline import run_multi_stage_tailoring
+            
+            # Note: We pass our internal async requester to the pipeline
+            response = await run_multi_stage_tailoring(
+                resume, 
+                job_description, 
+                self._make_request_async
             )
-
+            
+            logger.info(f"✅ Gemini: 3-Stage tailoring complete. Score: {response.atsScore}")
+            return response
+            
         except Exception as e:
-            logger.error(f"❌ Failed to merge tailored content: {e}")
-            logger.exception("Full traceback:")
-            return None
+            logger.error(f"❌ Gemini: Pipeline failure: {e}")
+            log_ai_error(e, {"model": self.model})
+            raise LLMProviderException(
+                message=f"Gemini pipeline failed: {str(e)}",
+                status_code=500
+            )
 
     @staticmethod
     def _extract_response_text(response) -> str:
@@ -796,12 +724,12 @@ STRICT REQUIREMENTS:
 
 
 # Singleton instance
-_gemini_service: Optional[GeminiService] = None
+_gemini_provider = None
 
 
-def get_gemini_service() -> GeminiService:
-    """Get or create Gemini service instance"""
-    global _gemini_service
-    if _gemini_service is None:
-        _gemini_service = GeminiService()
-    return _gemini_service
+def get_gemini_service():
+    """Get or create Gemini provider instance"""
+    global _gemini_provider
+    if _gemini_provider is None:
+        _gemini_provider = GeminiProvider()
+    return _gemini_provider

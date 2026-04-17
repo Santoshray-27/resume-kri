@@ -20,7 +20,8 @@ export default function Tailor() {
   const [errorMsg, setErrorMsg] = useState('');
   const [downloading, setDownloading] = useState<'pdf' | 'docx' | null>(null);
 
-  const canTailor = jobDescription.trim().length >= 50;
+  const hasNameAndEmail = !!(resume.personalInfo.name?.trim() && resume.personalInfo.email?.trim());
+  const canTailor = jobDescription.trim().length >= 50 && hasNameAndEmail;
   const hasExperience = resume.experience.length > 0;
   const hasSkills = Array.isArray(resume.skills)
     ? resume.skills.length > 0
@@ -173,6 +174,9 @@ We are looking for a Senior Backend Engineer to join our team. The ideal candida
           <AnimatePresence>
             {loadState === 'error' && (
               <StatusBanner type="error" message={errorMsg} />
+            )}
+            {!hasNameAndEmail && (
+              <StatusBanner type="error" message="Missing Profile Info: Please add your Name and Email in the Dashboard before tailoring." />
             )}
             {!canTailor && jobDescription.length > 0 && jobDescription.length < 50 && (
               <StatusBanner type="loading" message="Job description is too short (minimum 50 characters)." />

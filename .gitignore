@@ -86,6 +86,26 @@ backend/tests/__pycache__/
 *.pdf
 *.docx
 
+# Debug and Temporary scripts
+reproduce_issue.py
+test_gemini_debug.py
+debug_weasyprint.py
+test_pdf_gen.py
+health_output.json
+backend/reproduce_issue.py
+backend/test_gemini_debug.py
+
+# Task/Brain Artifacts
+artifacts/
+.gemini/
+.brain/
+**/brain/
+**/artifacts/
+
+# System
+.DS_Store
+Thumbs.db
+
 # Allow Open Resume app library files
 !open-resume-service/src/app/lib/
 !open-resume-service/src/app/lib/**
@@ -93,4 +113,3 @@ backend/tests/__pycache__/
 # Ignored JSON files
 backend.json
 ai_engineer.json
-backend/artifacts/

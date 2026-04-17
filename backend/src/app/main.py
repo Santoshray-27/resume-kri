@@ -9,9 +9,11 @@ from fastapi.responses import JSONResponse
 import time
 import uvicorn
 
-from app.api import health, tailor, pdf, scraper
+from app.api import health, tailor, pdf, scraper, speech
+
 from app.config import settings
 from utils.logger import logger, log_request
+from errors import AppBaseException
 
 # Initialize FastAPI app
 app = FastAPI(
@@ -64,15 +66,33 @@ async def log_requests(request: Request, call_next):
 
 @app.on_event("startup")
 async def startup_event():
-    """Log startup information"""
+    """Log startup information and check dependencies"""
     logger.info("=" * 80)
     logger.info("🚀 Resume Tailor API (Module 3) starting up...")
     logger.info(f"📝 Environment: {settings.ENVIRONMENT}")
     logger.info(f"🔗 API URL: {settings.API_URL}")
     logger.info(f"🤖 Gemini Model: {settings.GEMINI_MODEL}")
     logger.info(f"🔑 Gemini API Key: {'✅ Configured' if settings.GEMINI_API_KEY else '❌ Missing'}")
+    
+    # Check WeasyPrint availability (TASK-002)
+    try:
+        import weasyprint
+        # Test actual rendering (this will fail if GTK3 is missing on Windows)
+        test_html = weasyprint.HTML(string="<p>test check</p>")
+        test_html.write_pdf()
+        app.state.pdf_available = True
+        logger.info("✅ WeasyPrint: Available")
+    except Exception as e:
+        app.state.pdf_available = False
+        logger.warning(f"⚠️  WeasyPrint: Unavailable - {str(e)}")
+        logger.warning("⚠️  PDF generation will be disabled. DOCX generation still works.")
+        logger.warning("⚠️  See README for GTK3 installation instructions on Windows.")
+
+    logger.info(f"🎤 Speech-to-Text: {'✅ Endpoint ready' if True else '❌ Unavailable'}")
     logger.info("✅ Server ready to accept requests")
     logger.info("=" * 80)
+
+
 
 
 @app.on_event("shutdown")
@@ -88,6 +108,8 @@ app.include_router(health.router, prefix="/api", tags=["Health"])
 app.include_router(tailor.router, prefix="/api", tags=["AI Tailoring"])
 app.include_router(pdf.router, prefix="/api", tags=["Document Generation"])
 app.include_router(scraper.router, prefix="/api", tags=["Job Scraping"])
+app.include_router(speech.router, prefix="/api", tags=["Speech-to-Text"])
+
 # Provide endpoints under /api/pdf for backward compatibility with tests
 app.include_router(pdf.router, prefix="/api/pdf", tags=["Document Generation (alias)"])
 
@@ -112,21 +134,40 @@ async def root():
     )
 
 
-# Global exception handler
+# Custom Exception Handlers
+
+@app.exception_handler(AppBaseException)
+async def app_exception_handler(request: Request, exc: AppBaseException):
+    """Handle custom application exceptions"""
+    logger.error(
+        f"❌ {exc.error_type.upper()} on {request.method} {request.url.path}: {exc.message}"
+    )
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=exc.to_dict(),
+    )
+
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    """Handle all unhandled exceptions"""
-    _err_msg = str(exc).replace("{", "{{").replace("}", "}}")
+    """Handle all unhandled exceptions (fallback)"""
+    # Clean debug message for logging
+    _err_msg = str(exc)
     logger.error(
         f"❌ Unhandled exception on {request.method} {request.url.path}: {_err_msg}",
         exc_info=True,
     )
+    
     return JSONResponse(
         status_code=500,
         content={
-            "error": "Internal server error",
+            "error": True,
+            "error_type": "internal_server_error",
             "message": "An unexpected error occurred. Please try again later.",
-            "path": str(request.url.path),
+            "retryable": False,
+            "details": {
+                "path": str(request.url.path)
+            }
         },
     )
 

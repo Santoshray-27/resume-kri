@@ -6,10 +6,12 @@ Optimizes resumes for specific job descriptions using Gemini AI
 from fastapi import APIRouter, HTTPException, status
 from fastapi.responses import JSONResponse
 
+from app.config import settings
 from models.resume import TailorRequest, TailorResponse, ErrorResponse
-from services.gemini import get_gemini_service
+from services.router import get_llm_router
 from utils.logger import logger, log_error
 from utils import artifacts
+from errors import ResumeValidationException, LLMAllProvidersFailedException
 
 router = APIRouter()
 
@@ -19,86 +21,45 @@ router = APIRouter()
     response_model=TailorResponse,
     status_code=status.HTTP_200_OK,
     summary="Tailor Resume",
-    description="Optimize resume for a specific job description using AI",
+    description="Optimize resume for a specific job description using LLM Orchestration (Gemini -> Groq -> Sarvam)",
     responses={
         200: {"model": TailorResponse, "description": "Successfully tailored resume"},
         400: {"model": ErrorResponse, "description": "Invalid request"},
         500: {"model": ErrorResponse, "description": "AI service error"},
-        503: {"model": ErrorResponse, "description": "Service temporarily unavailable"},
+        503: {"model": ErrorResponse, "description": "All AI providers unavailable"},
     },
 )
 async def tailor_resume(request: TailorRequest):
     """
-    Tailor resume to match job description using Gemini AI
+    Tailor resume to match job description using Orchestrated LLMs
     
     This endpoint:
     1. Validates the resume and job description
-    2. Extracts keywords from the job description
-    3. Uses AI to optimize resume content
-    4. Calculates ATS compatibility score
-    5. Returns enhanced resume with suggestions
-    
-    **Important Notes:**
-    - All factual information (companies, dates, titles) remains unchanged
-    - Only phrasing and keyword integration is enhanced
-    - Processing time: 10-25 seconds
-    - Requires valid GEMINI_API_KEY in environment
-    
-    **Request Body:**
-    - resume: Complete resume object (required)
-    - jobDescription: Target job description text (required, min 50 chars)
-    - preserveStructure: Keep original structure (optional, default: true)
-    - targetRole: Target job role for optimization (optional)
-    
-    **Response:**
-    - tailoredResume: Optimized resume with enhanced content
-    - atsScore: Compatibility score (0-100)
-    - matchedKeywords: Keywords from JD found in resume
-    - missingKeywords: Important JD keywords not in resume
-    - suggestions: Actionable improvement suggestions
-    - changes: Summary of modifications made
+    2. Uses the LLM Router (Orchestrator) to find an available provider
+    3. Returns enhanced resume with suggestions
     """
     try:
         logger.info("=" * 80)
-        logger.info(f"📨 New tailor request received")
+        logger.info(f"📨 New tailor request received (Orchestrated)")
         logger.info(f"   Resume ID: {request.resume.id}")
-        logger.info(f"   Resume Name: {request.resume.name}")
         logger.info(f"   Candidate: {request.resume.personalInfo.name}")
-        logger.info(f"   Job Description Length: {len(request.jobDescription)} chars")
-        logger.info(f"   Target Role: {request.targetRole or 'Not specified'}")
-        logger.info(f"   Preserve Structure: {request.preserveStructure}")
         logger.info("=" * 80)
 
-        # Log resume details for debugging
-        logger.debug(f"Resume has {len(request.resume.experience)} work experiences")
-        logger.debug(f"Resume has {len(request.resume.projects)} projects")
-        logger.debug(f"Resume has {len(request.resume.skills)} skills")
+        # 1. Explicit Validation for mandatory fields (Task-001)
+        if not request.resume.personalInfo.name.strip():
+            raise ResumeValidationException("Candidate name is required for tailoring.")
+        if not request.resume.personalInfo.email.strip():
+            raise ResumeValidationException("Candidate email is required for tailoring.")
 
-        # Get Gemini service
-        try:
-            gemini_service = get_gemini_service()
-        except Exception as e:
-            _err_msg = str(e).replace("{", "{{").replace("}", "}}")
-            logger.error(f"Failed to initialize Gemini service: {_err_msg}")
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="AI service is not properly configured. Please check GEMINI_API_KEY.",
-            )
+        # Get LLM Router
+        llm_router = get_llm_router()
 
         # Tailor resume
-        logger.info("🤖 Sending request to Gemini AI...")
-        tailor_response = gemini_service.tailor_resume(
+        logger.info("🤖 Sending request to LLM Router...")
+        tailor_response = await llm_router.tailor_resume(
             resume=request.resume,
             job_description=request.jobDescription,
         )
-
-        # Check if tailoring succeeded
-        if not tailor_response:
-            logger.error("❌ Gemini AI failed to tailor resume")
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Gemini API is currently preserving energy (Rate Limit/Overloaded). Please try again in a moment.",
-            )
 
         # Log success
         logger.info("=" * 80)
@@ -128,62 +89,61 @@ async def tailor_resume(request: TailorRequest):
 
         return tailor_response
 
-    except HTTPException:
-        # Re-raise HTTP exceptions
+    except ResumeValidationException:
         raise
-
+    except LLMAllProvidersFailedException:
+        raise
     except ValueError as e:
-        # Validation errors
-        logger.error(f"Validation error: {e}")
-        log_error(e, {"request": request.model_dump()})
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid request: {str(e)}",
-        )
-
+        # Map ValueError to ResumeValidationException
+        raise ResumeValidationException(message=str(e))
     except Exception as e:
-        # Unexpected errors
-        _err_msg = str(e).replace("{", "{{").replace("}", "}}")
-        logger.error(f"Unexpected error in tailor endpoint: {_err_msg}")
-        log_error(
-            e,
-            {
-                "resume_id": request.resume.id,
-                "job_description_length": len(request.jobDescription),
-            },
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="An unexpected error occurred while processing your request. Please try again later.",
-        )
+        # Let global handler in main.py handle unexpected errors
+        # but log it here for context
+        logger.error(f"Unexpected error in tailor endpoint: {e}")
+        raise
 
 
 @router.get(
     "/tailor/status",
     status_code=status.HTTP_200_OK,
-    summary="Check Tailor Service Status",
-    description="Check if AI tailoring service is available",
+    summary="Check LLM Orchestration Status",
+    description="Check availability of all configured LLM providers",
 )
 async def tailor_status():
     """
-    Check if the AI tailoring service is properly configured and available
+    Check availability of all configured LLM providers in the router
     """
     try:
-        gemini_service = get_gemini_service()
+        router = get_llm_router()
+        available_providers = []
+        unavailable_providers = []
+        
+        for provider in router.providers:
+            # Basic configuration check (API key exists)
+            # In a real app, we might do a light ping here
+            if hasattr(provider, 'client') and provider.client is not None:
+                available_providers.append(provider.provider_name)
+            elif hasattr(provider, 'api_key') and provider.api_key:
+                available_providers.append(provider.provider_name)
+            else:
+                unavailable_providers.append(provider.provider_name)
+
         return JSONResponse(
             content={
-                "status": "available",
-                "model": gemini_service.model,
-                "message": "AI tailoring service is ready",
+                "status": "online" if available_providers else "offline",
+                "orch_strategy": settings.LLM_ROUTING_STRATEGY,
+                "available_providers": available_providers,
+                "unavailable_providers": unavailable_providers,
+                "message": f"LLM Router active with {len(available_providers)} providers"
             }
         )
     except Exception as e:
-        logger.error(f"Tailor service status check failed: {e}")
+        logger.error(f"LLM status check failed: {e}")
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={
-                "status": "unavailable",
+                "status": "error",
                 "error": str(e),
-                "message": "AI tailoring service is not properly configured",
+                "message": "LLM Router initialization failed"
             },
         )

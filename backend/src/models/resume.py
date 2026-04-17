@@ -243,17 +243,68 @@ class GeneratePDFRequest(BaseModel):
 
 
 class HealthResponse(BaseModel):
-    """Health check response"""
-
-    status: str
-    version: str
+    """
+    Health check response.
+    
+    Status values:
+    - "healthy": All systems operational
+    - "degraded": Some non-critical issues (e.g., not all LLM providers configured)
+    - "unhealthy": Critical issues (e.g., no LLM providers configured)
+    """
+    status: str = Field(..., description="Overall system status")
+    version: str = Field(..., description="API version")
     timestamp: datetime
-    services: dict = Field(default_factory=dict)
+    services: dict = Field(
+        default_factory=dict,
+        description="Detailed status of each service component"
+    )
 
 
 class ErrorResponse(BaseModel):
-    """Error response model"""
+    """Structured error response model for API failures"""
 
-    error: str
-    message: str
-    details: Optional[dict] = None
+    error: bool = Field(default=True, description="Always true for error responses")
+    error_type: str = Field(..., description="Machine-readable error code")
+    message: str = Field(..., description="Human-readable error message")
+    retryable: bool = Field(default=False, description="Whether the request can be retried")
+    provider: Optional[str] = Field(None, description="The service provider that failed (if applicable)")
+    details: Optional[Dict[str, Any]] = Field(default_factory=dict, description="Additional error context")
+
+
+class TranscriptResult(BaseModel):
+    """Result of a speech-to-text transcription"""
+    transcript: str = Field(
+        ...,
+        description="The transcribed text from the audio"
+    )
+    language: str = Field(
+        default="en-IN",
+        description="Language code used for transcription"
+    )
+    confidence: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Confidence score of the transcription (0.0 to 1.0)"
+    )
+    duration_seconds: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        description="Duration of the audio in seconds"
+    )
+    provider_used: Optional[str] = Field(
+        default=None,
+        description="Which speech provider processed the audio"
+    )
+    word_count: Optional[int] = Field(
+        default=None,
+        description="Number of words in the transcript"
+    )
+
+
+class SpeechTranscribeResponse(BaseModel):
+    """Response model for the speech transcription endpoint"""
+    success: bool = True
+    data: TranscriptResult
+    message: str = "Transcription successful"
+
